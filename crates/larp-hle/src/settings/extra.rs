@@ -49,6 +49,12 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
         first: Some("LARP_MOUSE_SENS"),
     },
+    Start {
+        key: "aim_sensitivity",
+        store: Store::Controls,
+        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2")],
+        first: Some("LARP_AIM_SENS"),
+    },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
     Start {

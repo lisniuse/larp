@@ -66,6 +66,12 @@ static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// The aim (ADS) sensitivity multiplier, kept beside `SENS_BITS`; bits 0 (never
+/// stored yet) reads as the default 1.0 (`aim_sensitivity`).
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// The live left trigger value as last handed to the title (`mnk_pad`): bits
+/// of an f32, so `[` / `]` can tell whether the player is aiming right now.
+static AIM_LIVE_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
@@ -521,6 +527,8 @@ struct LiveStore {
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
     sens: f32,
+    /// Multiplied into `sens` while the left trigger (aim) is held on foot.
+    aim_sens: f32,
     invert_y: bool,
     wheel_invert: bool,
     vehicle_auto_center: AutoCenterMode,
@@ -686,6 +694,7 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
+    AIM_SENS_BITS.store(s.aim_sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
@@ -704,6 +713,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
+            .unwrap_or(1.0);
+        let mut aim_sens = std::env::var("LARP_AIM_SENS")
+            .or_else(|_| std::env::var("DARNER_AIM_SENS"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (MIN_SENS..=MAX_SENS).contains(v))
             .unwrap_or(1.0);
         let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
@@ -773,6 +788,15 @@ fn store() -> &'static Mutex<LiveStore> {
                 sens = v;
             }
         }
+        if let Some(v) = custom
+            .get("aim_sensitivity")
+            .or_else(|| custom.get("ads_sensitivity"))
+            .and_then(|s| s.parse::<f32>().ok())
+        {
+            if v.is_finite() && (MIN_SENS..=MAX_SENS).contains(&v) {
+                aim_sens = v;
+            }
+        }
         if let Some(v) = custom.get("invert_y") {
             invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
@@ -796,6 +820,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let bindings = Arc::new(build_bindings(&custom));
         tracing::info!(
             sensitivity = sens,
+            aim_sensitivity = aim_sens,
             invert_y,
             wheel_invert = wheel_inv,
             binds = bindings.buttons.len(),
@@ -808,6 +833,7 @@ fn store() -> &'static Mutex<LiveStore> {
             entries: custom,
             bindings,
             sens,
+            aim_sens,
             invert_y,
             wheel_invert: wheel_inv,
             vehicle_auto_center: auto_center,
@@ -904,6 +930,25 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     let cur = look_sensitivity();
     let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);
     let _ = set_sensitivity(next);
+    next
+}
+
+pub(crate) fn set_aim_sensitivity(sens: f32) -> Result<PathBuf, String> {
+    let clamped = sens.clamp(MIN_SENS, MAX_SENS);
+    mutate_and_save(|s| {
+        s.aim_sens = clamped;
+        let val = format!("{clamped:.2}");
+        s.entries.insert("aim_sensitivity".to_owned(), val.clone());
+        s.entries.remove("ads_sensitivity");
+        s.raw_text = upsert_ini_key(&s.raw_text, "aim_sensitivity", &["ads_sensitivity"], &val);
+    })
+}
+
+/// `[` / `]` while aiming step the aim multiplier instead of the plain one.
+pub(crate) fn adjust_aim_sensitivity(factor: f32) -> f32 {
+    let cur = aim_sensitivity();
+    let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);
+    let _ = set_aim_sensitivity(next);
     next
 }
 
@@ -1154,6 +1199,21 @@ pub(super) fn discard_motion() {
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+/// The aim (ADS) sensitivity multiplier (`controls.ini` `aim_sensitivity`,
+/// `LARP_AIM_SENS`; 1.0 by default): what the look sensitivity is multiplied
+/// by while the left trigger is held on foot, so aiming down sights can turn
+/// slower than free look. In a vehicle the left trigger is the brake, and the
+/// plain look sensitivity stands.
+pub fn aim_sensitivity() -> f32 {
+    let _ = load_config();
+    let bits = AIM_SENS_BITS.load(Ordering::Relaxed);
+    if bits == 0 {
+        1.0
+    } else {
+        f32::from_bits(bits).clamp(MIN_SENS, MAX_SENS)
+    }
 }
 
 /// Vehicle camera auto-center mode (`vehicle_auto_center`, `LARP_VEHICLE_AUTO_CENTER`).
@@ -1416,13 +1476,26 @@ pub fn handle_window_message(
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
                 } else if CAPTURED.load(Ordering::Relaxed) {
+                    // While aiming, the brackets step the aim multiplier;
+                    // otherwise the plain look sensitivity.
+                    let aiming = f32::from_bits(AIM_LIVE_BITS.load(Ordering::Relaxed)) > 0.0;
                     if wparam == 0xDB /* '[' */ {
-                        let next = adjust_sensitivity(1.0 / 1.15);
-                        tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                        if aiming {
+                            let next = adjust_aim_sensitivity(1.0 / 1.15);
+                            tracing::info!(aim_sensitivity = next, "aim sensitivity decreased");
+                        } else {
+                            let next = adjust_sensitivity(1.0 / 1.15);
+                            tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                        }
                         return true;
                     } else if wparam == 0xDD /* ']' */ {
-                        let next = adjust_sensitivity(1.15);
-                        tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                        if aiming {
+                            let next = adjust_aim_sensitivity(1.15);
+                            tracing::info!(aim_sensitivity = next, "aim sensitivity increased");
+                        } else {
+                            let next = adjust_sensitivity(1.15);
+                            tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                        }
                         return true;
                     }
                 }
@@ -1740,9 +1813,21 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
+    AIM_LIVE_BITS.store(left_trigger.to_bits(), Ordering::Relaxed);
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    // Aimed down sights on foot: the mouse turns the stick at the aim
+    // multiplier (`aim_sensitivity`, `LARP_AIM_SENS`) times the look
+    // sensitivity. In a vehicle the left trigger is the brake, so there the
+    // plain value stands; with the direct camera live, `mousehook` scales by
+    // the title's own zoom instead.
+    let bits = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    let aim_bits = AIM_SENS_BITS.load(Ordering::Relaxed);
+    let sens = if left_trigger > 0.0 && !driving && !direct_active && aim_bits != 0 {
+        bits * f32::from_bits(aim_bits).clamp(MIN_SENS, MAX_SENS)
+    } else {
+        bits
+    };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
